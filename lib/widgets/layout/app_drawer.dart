@@ -6,6 +6,7 @@ import 'package:quark/controllers/chat_unread_controller.dart';
 import 'package:quark/controllers/data_protection_controller.dart';
 import 'package:quark/router.dart';
 import 'package:quark/services/app_settings.dart';
+import 'package:quark/services/settings_service.dart';
 import 'package:quark/services/users_service.dart';
 import 'package:quark/utils/error_text.dart';
 import 'package:quark/utils/host_display.dart';
@@ -20,10 +21,12 @@ import 'package:quark_widgets/quark_widgets.dart';
 /// row goes to its page with `context.go`; the row for the page the drawer
 /// was opened from closes the drawer instead.
 ///
-/// The apps lead, in [apps] order when the account has no pins, or split into
-/// the opening app plus pinned apps in pin order followed by a collapsible
-/// "More apps" row whose expansion state lives locally on the device in
-/// [AppSettings.drawerMoreAppsExpanded] (#4662). Every app is filtered to the
+/// The apps lead, in the account's own order when it has no pins, or split
+/// into the opening app plus pinned apps in pin order followed by a
+/// collapsible "More apps" row whose expansion state lives locally on the
+/// device in [AppSettings.drawerMoreAppsExpanded] (#4662). Holding an app and
+/// dragging it reorders its list (#5264): the pins when there are any, and
+/// [AppSettings.drawerOrder] otherwise and under "More apps". Every app is filtered to the
 /// account's granted apps from [AppSettings.apps] (#4114), and the pages for
 /// looking after the Quark follow under "Manage" (#2046). Trash has no row:
 /// Files and Photos lead to it, and `/trash` still opens it (#4153).
@@ -52,6 +55,7 @@ class AppDrawer extends StatefulWidget {
     this.unread,
     this.protection,
     this.savePinnedApps,
+    this.saveDrawerOrder,
     super.key,
   });
 
@@ -69,7 +73,12 @@ class AppDrawer extends StatefulWidget {
   /// tests pass one.
   final Future<List<String>> Function(List<String> appIds)? savePinnedApps;
 
-  /// The apps every account is offered, in the order the drawer lists them.
+  /// Saves the order of the apps instead of
+  /// [SettingsService.setMyDrawerOrder]; tests pass one.
+  final Future<void> Function(List<String> names)? saveDrawerOrder;
+
+  /// The apps every account is offered, in the order the drawer lists them
+  /// until the account makes its own.
   static const apps = [
     QuarkDrawerSection.files,
     QuarkDrawerSection.photos,
@@ -175,23 +184,69 @@ class AppDrawer extends StatefulWidget {
     ]);
   }
 
+  /// [apps] in the account's [order], a list of section names (#5264). Names
+  /// that are not apps are skipped, and apps [order] leaves out follow in
+  /// [apps] order.
+  static List<QuarkDrawerSection> orderedApps(Iterable<String> order) {
+    final byName = {for (final section in apps) section.name: section};
+    return List.unmodifiable({
+      for (final name in order) ?byName[name],
+      ...apps,
+    });
+  }
+
+  /// The section names to save once [moved], some of the apps in [order], were
+  /// put in a new order (#5264).
+  ///
+  /// Only the places [moved] already held change hands, so an app the drawer
+  /// did not show, one an admin turned off say, stays where it was.
+  static List<String> reorderedNames(
+    Iterable<String> order,
+    List<QuarkDrawerSection> moved,
+  ) {
+    final next = moved.iterator;
+    return List.unmodifiable([
+      for (final section in orderedApps(order))
+        if (moved.contains(section) && next.moveNext())
+          next.current.name
+        else
+          section.name,
+    ]);
+  }
+
+  /// The pinned app ids to save once the top of a drawer with pins reads
+  /// [moved] (#5264).
+  ///
+  /// An opening app that is not in [pinnedApps] leads without a pin, so it
+  /// gains one only when it was moved off the first place.
+  static List<String> reorderedPins(
+    List<QuarkDrawerSection> moved, {
+    required List<String> pinnedApps,
+    String? landingAppId,
+  }) {
+    final ids = [for (final section in moved) ?appIdForSection(section)];
+    final landingStillLeads =
+        ids.firstOrNull == landingAppId && !pinnedApps.contains(landingAppId);
+    return List.unmodifiable(landingStillLeads ? ids.skip(1) : ids);
+  }
+
   /// Splits allowed drawer sections into leading [apps] and trailing [moreApps]
   /// (#4662).
   ///
   /// When [pinnedApps] has no granted entries, every allowed section stays in
-  /// [AppDrawer.apps] order in [apps] and [moreApps] is empty. Otherwise,
-  /// [apps] leads with the effective opening app (when granted) followed by the
-  /// granted pinned apps in pin order (without duplicating the opening app), and
-  /// [moreApps] holds every remaining allowed section in [AppDrawer.apps]
-  /// order.
+  /// [drawerOrder] in [apps] and [moreApps] is empty. Otherwise, [apps] holds
+  /// the granted pinned apps in pin order, led by the effective opening app
+  /// unless that is pinned itself, and [moreApps] holds every remaining allowed
+  /// section in [drawerOrder]. See [orderedApps] for how that order is read.
   static ({List<QuarkDrawerSection> apps, List<QuarkDrawerSection> moreApps})
   splitApps({
     required Set<String> grantedApps,
     String? landingApp,
     Iterable<String> pinnedApps = const [],
+    Iterable<String> drawerOrder = const [],
   }) {
     final allowed = [
-      for (final section in apps)
+      for (final section in orderedApps(drawerOrder))
         if (isSectionAllowed(section, grantedApps)) section,
     ];
     final grantedPins = grantedPinnedAppIds(pinnedApps, grantedApps);
@@ -203,7 +258,8 @@ class AppDrawer extends StatefulWidget {
       grantedApps,
       landingApp: landingApp,
     );
-    final landingSection = effectiveLandingId == null
+    final landingSection =
+        effectiveLandingId == null || grantedPins.contains(effectiveLandingId)
         ? null
         : sectionForAppId(effectiveLandingId);
 
@@ -212,7 +268,7 @@ class AppDrawer extends StatefulWidget {
         landingSection,
       for (final id in grantedPins)
         if (sectionForAppId(id) case final section?
-            when allowed.contains(section) && section != landingSection)
+            when allowed.contains(section))
           section,
     ];
     final topSet = top.toSet();
@@ -271,15 +327,23 @@ class _AppDrawerState extends State<AppDrawer> {
     final appId = AppDrawer.appIdForSection(section);
     if (appId == null) return;
     final settings = AppSettings.instance;
-    final grantedApps = settings.effectiveApps;
+    final currentGranted = AppDrawer.grantedPinnedAppIds(
+      settings.pinnedApps.value,
+      settings.effectiveApps,
+    );
+    await _savePins(
+      pin
+          ? [...currentGranted, if (!currentGranted.contains(appId)) appId]
+          : [
+              for (final id in currentGranted)
+                if (id != appId) id,
+            ],
+    );
+  }
+
+  Future<void> _savePins(List<String> next) async {
+    final settings = AppSettings.instance;
     final previous = List<String>.from(settings.pinnedApps.value);
-    final currentGranted = AppDrawer.grantedPinnedAppIds(previous, grantedApps);
-    final next = pin
-        ? [...currentGranted, if (!currentGranted.contains(appId)) appId]
-        : [
-            for (final id in currentGranted)
-              if (id != appId) id,
-          ];
     await settings.setPinnedApps(next);
     try {
       final save = widget.savePinnedApps ?? UsersService.setMyPinnedApps;
@@ -292,6 +356,17 @@ class _AppDrawerState extends State<AppDrawer> {
         SnackBar(content: Text(Errors.message(e, 'save your pinned apps'))),
       );
     }
+  }
+
+  /// Keeps the new order on this device even when the account cannot take it,
+  /// as the other personal preferences do.
+  Future<void> _saveOrder(List<QuarkDrawerSection> moved) {
+    final save = widget.saveDrawerOrder ?? SettingsService.setMyDrawerOrder;
+    return SettingsService.logFailure(
+      save(
+        AppDrawer.reorderedNames(AppSettings.instance.drawerOrder.value, moved),
+      ),
+    );
   }
 
   @override
@@ -314,6 +389,7 @@ class _AppDrawerState extends State<AppDrawer> {
         settings.apps,
         settings.landingApp,
         settings.pinnedApps,
+        settings.drawerOrder,
         settings.drawerMoreAppsExpanded,
         settings.activeHostNotifier,
         _unread,
@@ -327,6 +403,7 @@ class _AppDrawerState extends State<AppDrawer> {
           grantedApps: grantedApps,
           landingApp: landingApp,
           pinnedApps: settings.pinnedApps.value,
+          drawerOrder: settings.drawerOrder.value,
         );
         final grantedPins = AppDrawer.grantedPinnedAppIds(
           settings.pinnedApps.value,
@@ -370,6 +447,16 @@ class _AppDrawerState extends State<AppDrawer> {
           pinnedApps: pinnedSections,
           pinnableApps: pinnableSections,
           onPinChanged: _togglePin,
+          onAppsReordered: grantedPins.isEmpty
+              ? _saveOrder
+              : (moved) => _savePins(
+                  AppDrawer.reorderedPins(
+                    moved,
+                    pinnedApps: grantedPins,
+                    landingAppId: effectiveLandingId,
+                  ),
+                ),
+          onMoreAppsReordered: _saveOrder,
           hasUnreadChat: _unread.hasUnread,
           status: status == null || level == null
               ? null
